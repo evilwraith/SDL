@@ -241,4 +241,6 @@ extern void KMSDRM_RestoreWindow(SDL_VideoDevice *_this, SDL_Window *window);
 extern void KMSDRM_DestroyWindow(SDL_VideoDevice *_this, SDL_Window *window);
 extern bool KMSDRM_SetWindowFocusable(SDL_VideoDevice *_this, SDL_Window *window, bool focusable);
 
+/* (no public helper declarations here; see include/SDL3/SDL_kmsdrm_helpers.h) */
+
 #endif // SDL_kmsdrmvideo_h
