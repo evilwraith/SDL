@@ -1,6 +1,6 @@
 /*
   Simple DirectMedia Layer
-  Copyright (C) 1997-2026 Sam Lantinga <slouken@libsdl.org>
+  Copyright (C) 1997-2025 Sam Lantinga <slouken@libsdl.org>
 
   This software is provided 'as-is', without any express or implied
   warranty.  In no event will the authors be held liable for any damages
@@ -1454,7 +1454,8 @@ static bool KMSDRM_InitDisplays(SDL_VideoDevice *_this)
     SDL_LogDebug(SDL_LOG_CATEGORY_VIDEO, "Opened DRM FD (%d)", viddata->drm_fd);
 
     // Set ATOMIC & UNIVERSAL PLANES compatibility
-    viddata->is_atomic = set_client_atomic_caps(viddata->drm_fd);
+    // viddata->is_atomic = set_client_atomic_caps(viddata->drm_fd);
+    viddata->is_atomic = false; // FORCE LEGACY for ALP4K/RK3588
 
     SDL_LogDebug(SDL_LOG_CATEGORY_VIDEO, "DRM FD (%d) %s atomic", viddata->drm_fd, viddata->is_atomic ? "SUPPORTS" : "DOES NOT SUPPORT");
 
@@ -1546,7 +1547,15 @@ static bool KMSDRM_GBMInit(SDL_VideoDevice *_this, SDL_DisplayData *dispdata)
         }
     }
 
-    viddata->is_atomic = set_client_atomic_caps(viddata->drm_fd);
+    /* VPINBALL: stay on the legacy modesetting path, consistently with KMSDRM_InitDisplays() and
+       KMSDRM_VideoInit(). This site used to call set_client_atomic_caps() and so silently put the
+       fd back into atomic mode, on a possibly REOPENED fd, undoing the force-legacy above.
+
+       UNIVERSAL_PLANES must still be enabled: setup_plane() below looks the primary plane up by
+       DRM_PLANE_TYPE, and that property is only exposed once the cap is set. Dropping it makes
+       GBMInit fail with "can't find suitable display plane". Only ATOMIC is withheld. */
+    KMSDRM_drmSetClientCap(viddata->drm_fd, DRM_CLIENT_CAP_UNIVERSAL_PLANES, 1);
+    viddata->is_atomic = false;
 
     // Set the FD as current DRM master.
     KMSDRM_drmSetMaster(viddata->drm_fd);
@@ -1850,21 +1859,27 @@ bool KMSDRM_CreateSurfaces(SDL_VideoDevice *_this, SDL_Window *window)
         /* We can't get the EGL context yet because SDL_CreateRenderer has not been called,
            but we need an EGL surface NOW, or GL won't be able to render into any surface
            and we won't see the first frame. */
-        SDL_EGL_SetRequiredVisualId(_this, surface_fmt);
-        windata->egl_surface = SDL_EGL_CreateSurface(_this, window, (NativeWindowType)windata->gs);
-        if (windata->egl_surface == EGL_NO_SURFACE) {
-            SDL_LogWarn(SDL_LOG_CATEGORY_VIDEO, "KMSDRM: SDL_EGL_CreateSurface(GBM_FORMAT_%s) failed: %s", gbm_formats[i].name, SDL_GetError());
-            KMSDRM_gbm_surface_destroy(windata->gs);
-            windata->gs = NULL;
-            continue;  // try the next one.
-        }
+        if (SDL_GetHintBoolean("SDL_KMSDRM_SKIP_EGL_SURFACE", false)) {
+            // VPINBALL: the caller (bgfx) creates its own EGL surface on the exported GBM surface
+            windata->egl_surface = EGL_NO_SURFACE;
+            SDL_LogInfo(SDL_LOG_CATEGORY_VIDEO, "Skipping EGL surface creation due to SDL_KMSDRM_SKIP_EGL_SURFACE hint.");
+        } else {
+            SDL_EGL_SetRequiredVisualId(_this, surface_fmt);
+            windata->egl_surface = SDL_EGL_CreateSurface(_this, window, (NativeWindowType)windata->gs);
+            if (windata->egl_surface == EGL_NO_SURFACE) {
+                SDL_LogWarn(SDL_LOG_CATEGORY_VIDEO, "KMSDRM: SDL_EGL_CreateSurface(GBM_FORMAT_%s) failed: %s", gbm_formats[i].name, SDL_GetError());
+                KMSDRM_gbm_surface_destroy(windata->gs);
+                windata->gs = NULL;
+                continue;  // try the next one.
+            }
 
-        /* Current context passing to EGL is now done here. If something fails,
-           go back to delayed SDL_EGL_MakeCurrent() call in SwapWindow. */
-        egl_context = (EGLContext)SDL_GL_GetCurrentContext();
-        result = SDL_EGL_MakeCurrent(_this, windata->egl_surface, egl_context);
-        if (!result) {
-            SDL_LogWarn(SDL_LOG_CATEGORY_VIDEO, "KMSDRM: SDL_EGL_MakeCurrent with GBM_FORMAT_%s failed: %s", gbm_formats[i].name, SDL_GetError());
+            /* Current context passing to EGL is now done here. If something fails,
+               go back to delayed SDL_EGL_MakeCurrent() call in SwapWindow. */
+            egl_context = (EGLContext)SDL_GL_GetCurrentContext();
+            result = SDL_EGL_MakeCurrent(_this, windata->egl_surface, egl_context);
+            if (!result) {
+                SDL_LogWarn(SDL_LOG_CATEGORY_VIDEO, "KMSDRM: SDL_EGL_MakeCurrent with GBM_FORMAT_%s failed: %s", gbm_formats[i].name, SDL_GetError());
+            }
         }
 
         _this->gl_config.red_size = gbm_formats[i].r;
@@ -1942,6 +1957,7 @@ bool KMSDRM_VideoInit(SDL_VideoDevice *_this)
     if (!KMSDRM_InitDisplays(_this)) {
         result = SDL_SetError("error getting KMSDRM displays information");
     }
+    viddata->is_atomic = false; // VPINBALL: Force legacy path for RK3588/Mali
 
 #ifdef SDL_INPUT_LINUXEV
     SDL_EVDEV_Init();
@@ -2245,6 +2261,9 @@ bool KMSDRM_CreateWindow(SDL_VideoDevice *_this, SDL_Window *window, SDL_Propert
     SDL_SetNumberProperty(props, SDL_PROP_WINDOW_KMSDRM_DEVICE_INDEX_NUMBER, viddata->devindex);
     SDL_SetNumberProperty(props, SDL_PROP_WINDOW_KMSDRM_DRM_FD_NUMBER, viddata->drm_fd);
     SDL_SetPointerProperty(props, SDL_PROP_WINDOW_KMSDRM_GBM_DEVICE_POINTER, viddata->gbm_dev);
+    // VPINBALL: Export GBM surface and CRTC ID for direct page-flip access
+    SDL_SetPointerProperty(props, "SDL.window.kmsdrm.gbm_surface", windata->gs);
+    SDL_SetNumberProperty(props, "SDL.window.kmsdrm.crtc_id", (Sint64)dispdata->crtc.crtc->crtc_id);
 
     if ((window->flags & SDL_WINDOW_NOT_FOCUSABLE) == 0) {
         /* Focus on the newly created window.
@@ -2307,6 +2326,33 @@ void KMSDRM_RestoreWindow(SDL_VideoDevice *_this, SDL_Window *window)
 bool KMSDRM_SetWindowFocusable(SDL_VideoDevice *_this, SDL_Window *window, bool focusable)
 {
     return true;  // this just has to exist or SDL_SetWindowFocusable() will refuse to change the window flag.
+}
+
+/* VPINBALL: implementation of the helper declared in <SDL3/SDL_kmsdrm_helpers.h>.
+   It was declared in the public header and registered in the dynapi (SDL_dynapi.sym /
+   SDL_dynapi_procs.h) but never defined, so linking libSDL3.so failed with
+   "undefined reference to SDL_KMSDRM_GetGBMHandles_REAL".
+
+   Reads the same window properties KMSDRM_CreateWindow() publishes, so it needs no access to
+   driver-internal structs and returns exactly what the property path would. */
+int SDL_KMSDRM_GetGBMHandles(SDL_Window *window, void **out_dev, void **out_surf)
+{
+    void *dev = NULL, *surf = NULL;
+
+    if (window) {
+        const SDL_PropertiesID props = SDL_GetWindowProperties(window);
+        dev = SDL_GetPointerProperty(props, SDL_PROP_WINDOW_KMSDRM_GBM_DEVICE_POINTER, NULL);
+        surf = SDL_GetPointerProperty(props, "SDL.window.kmsdrm.gbm_surface", NULL);
+    }
+
+    if (out_dev) {
+        *out_dev = dev;
+    }
+    if (out_surf) {
+        *out_surf = surf;
+    }
+
+    return (dev && surf) ? 0 : -1;
 }
 
 #endif // SDL_VIDEO_DRIVER_KMSDRM
