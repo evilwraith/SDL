@@ -1029,7 +1029,16 @@ static int ALSA_pcm_cfg_hw_chans_n_scan(struct ALSA_pcm_cfg_ctx *ctx, unsigned i
         }
         // let approximate the minimum number of periods per buffer (we target a double buffer)
         ctx->periods = 2;
+        // A device that fixes its period can return a smaller one than requested above (dmix: the period of its slave).
+        // Two of those are a smaller buffer than the double buffer targeted: keep the size of the target instead.
+        if ((ctx->persize > 0) && (ctx->persize < (snd_pcm_uframes_t) ctx->device->sample_frames)) {
+            ctx->periods = (unsigned int) (((2 * (snd_pcm_uframes_t) ctx->device->sample_frames) + ctx->persize - 1) / ctx->persize);
+        }
         status = ALSA_snd_pcm_hw_params_set_periods_min(ctx->device->hidden->pcm, ctx->hwparams, &(ctx->periods), NULL);
+        if ((status < 0) && (ctx->periods > 2)) {
+            ctx->periods = 2; // the device cannot hold that many periods
+            status = ALSA_snd_pcm_hw_params_set_periods_min(ctx->device->hidden->pcm, ctx->hwparams, &(ctx->periods), NULL);
+        }
         if (status < 0) {
             SDL_SetError("ALSA: Couldn't set the minimum number of periods per buffer: %s", ALSA_snd_strerror(status));
             return -1;
