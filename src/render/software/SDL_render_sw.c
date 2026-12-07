@@ -156,7 +156,12 @@ static bool SW_CreateTexture(SDL_Renderer *renderer, SDL_Texture *texture, SDL_P
         }
     }
 
-    if (texture->access == SDL_TEXTUREACCESS_STATIC) {
+    /* Only RLE encode textures without an alpha channel: the RLE blender writes
+     * its destination opaque (BLIT_TRANSL_888 ends in "| 0xff000000"), so a
+     * blended draw of such a texture on a transparent target texture would
+     * leave the target opaque wherever it touched. SDL2 had this condition.
+     */
+    if (texture->access == SDL_TEXTUREACCESS_STATIC && !SDL_ISPIXELFORMAT_ALPHA(texture->format)) {
         SDL_SetSurfaceRLE(surface, true);
     }
 
